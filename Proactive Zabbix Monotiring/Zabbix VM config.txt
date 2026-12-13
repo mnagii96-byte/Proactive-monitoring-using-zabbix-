@@ -1,0 +1,140 @@
+# Zabbix VM Config
+
+Install and configuration of Zabbix 8.0 (server, nginx frontend, MySQL) on an Ubuntu 24.04 VM, compared against the official package installation guide.
+
+Reference: <https://www.zabbix.com/documentation/8.0/manual/installation/install/packages>
+
+## Environment
+
+| Item | Value |
+|------|-------|
+| Hostname | `zabbix` |
+| IP address | `10.13.1.86` |
+| OS | Ubuntu 24.04 |
+| Zabbix version | 8.0 |
+| Web server | nginx (`server_name zabbix-nagy.com`) |
+| PHP | php8.3-fpm |
+| Database | MySQL 8.0.x |
+| Agent rollout | `zabbix-agent2`, pushed to hosts with Ansible from the control node |
+
+## Comparison with the official guide
+
+| Area | Official guide | This setup |
+|------|----------------|------------|
+| OS / repo package | Ubuntu 24.04, `zabbix-release_latest_8.0+ubuntu24.04_all.deb` | Same |
+| Packages | `zabbix-server-mysql zabbix-frontend-php zabbix-nginx-conf zabbix-sql-scripts zabbix-agent` | Same stack (server, nginx frontend, MySQL) |
+| Frontend | nginx, example `listen 8080;` and `server_name example.com;` | nginx with `server_name zabbix-nagy.com` |
+| Database | MySQL, utf8mb4 / utf8mb4_bin | MySQL 8.0.x, which is **older than the version Zabbix 8.0 supports** (8.4+) |
+| Server start | `zabbix-server` starts normally | Failed at first start with "unsupported MySQL version" |
+| Agent on hosts | `zabbix-agent` | `zabbix-agent2` rolled out via Ansible |
+
+### Main difference: unsupported MySQL version
+
+Zabbix 8.0 requires MySQL 8.4 or newer. With MySQL 8.0.x, `zabbix-server` refuses to start. There are two options:
+
+1. **Supported fix:** upgrade MySQL to 8.4+ (or point the server at a supported database host).
+2. **Workaround:** allow the unsupported version in `/etc/zabbix/zabbix_server.conf`:
+
+   ```ini
+   AllowUnsupportedDBVersions=1
+   ```
+
+   This starts the server, but the combination is unsupported and may break on upgrades.
+
+## Installation steps
+
+### 1. Become root
+
+```bash
+sudo -s
+```
+
+### 2. Install the Zabbix repository
+
+```bash
+wget https://repo.zabbix.com/zabbix/8.0/release/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest_8.0+ubuntu24.04_all.deb
+dpkg -i zabbix-release_latest_8.0+ubuntu24.04_all.deb
+apt update
+```
+
+### 3. Install server, frontend and agent
+
+```bash
+apt install zabbix-server-mysql zabbix-frontend-php zabbix-nginx-conf zabbix-sql-scripts zabbix-agent
+```
+
+### 4. Create the initial database
+
+Run on the database host:
+
+```bash
+mysql -uroot -p
+```
+
+```sql
+create database zabbix character set utf8mb4 collate utf8mb4_bin;
+create user zabbix@localhost identified by '<DB_PASSWORD>';
+grant all privileges on zabbix.* to zabbix@localhost;
+set global log_bin_trust_function_creators = 1;
+quit;
+```
+
+Import the initial schema and data on the Zabbix server host:
+
+```bash
+zcat /usr/share/zabbix/sql-scripts/mysql/server.sql.gz | mysql --default-character-set=utf8mb4 -uzabbix -p zabbix
+```
+
+Disable `log_bin_trust_function_creators` after the import:
+
+```bash
+mysql -uroot -p
+```
+
+```sql
+set global log_bin_trust_function_creators = 0;
+quit;
+```
+
+### 5. Configure the database for the Zabbix server
+
+Edit `/etc/zabbix/zabbix_server.conf`:
+
+```ini
+DBPassword=<DB_PASSWORD>
+```
+
+Only if staying on MySQL 8.0.x (see above):
+
+```ini
+AllowUnsupportedDBVersions=1
+```
+
+### 6. Configure nginx for the frontend
+
+Edit `/etc/zabbix/nginx.conf`, uncomment and set the `listen` and `server_name` directives:
+
+```nginx
+listen 8080;                  # set your port
+server_name zabbix-nagy.com;
+```
+
+### 7. Start and enable the services
+
+```bash
+systemctl restart zabbix-server zabbix-agent nginx php8.3-fpm
+systemctl enable zabbix-server zabbix-agent nginx php8.3-fpm
+```
+
+## Verify
+
+```bash
+systemctl status zabbix-server
+tail -n 50 /var/log/zabbix/zabbix_server.log
+```
+
+Then open `http://zabbix-nagy.com:<port>` (or `http://10.13.1.86:<port>`) to finish the frontend setup wizard.
+
+## Rolling out zabbix-agent2 to hosts
+
+Agents on monitored hosts use `zabbix-agent2`, deployed with an Ansible playbook run from the control node. Each agent's `Server=` / `ServerActive=` should point to the Zabbix server at `10.13.1.86`. The playbook is documented separately in this repo.
